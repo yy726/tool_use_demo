@@ -50,6 +50,26 @@ def test_reward_modes(weather_tasks):
         make_reward_fn("llm_judge")
 
 
+def test_unfinished_rollouts_get_the_floor(weather_tasks):
+    task = weather_tasks[0]
+    calls = [(c["tool"], c["args"]) for c in task["optimal_plan"][0]]
+    finished_wrong = run(final="Answer: 12")  # answers from memory: relevance 1, but it stopped
+    no_answer = run(calls)  # the right call, then no final turn (round budget or token budget used up)
+    over_budget = run(calls * 5, final="Answer: " + task["aspects"][0]["answers"][0])  # 5 calls in one round
+    completions = [good(task), finished_wrong, no_answer, over_budget, good(task)]
+    ids = [[0] * 50, [0] * 20, [0] * 60, [0] * 90, [0] * 100]  # the last rollout fills the token budget of 100
+    logged = {}
+    fn = make_reward_fn("graded_cost", max_completion_length=100)
+    rewards = fn(completions=completions, task=[task] * 5, completion_ids=ids, log_metric=lambda k, v: logged.__setitem__(k, v))
+    # a cut-off rollout gets the floor even though its text holds a perfect answer
+    assert rewards == [1.0, 0.0, -1.0, -1.0, -1.0]
+    assert logged["planner/truncated"] == pytest.approx(1 / 5) and logged["planner/unfinished"] == pytest.approx(3 / 5)
+    # the floor is below every finished rollout, and each mode floors at its own minimum
+    assert make_reward_fn("graded_cost")(completions=[good(task)], task=[task], completion_ids=[[0] * 100]) == [1.0]  # no budget given
+    for mode in ("binary", "graded"):
+        assert make_reward_fn(mode, max_completion_length=100)(completions=completions, task=[task] * 5, completion_ids=ids) == [1.0, 0.0, 0.0, 0.0, 0.0]
+
+
 def test_zero_variance_fraction():
     assert zero_variance_fraction(["a", "a", "b", "b"], [1.0, 1.0, 0.0, 1.0]) == 0.5
     assert zero_variance_fraction(["a", "b"], [1.0, 0.0]) == 0.0  # groups of one carry no information

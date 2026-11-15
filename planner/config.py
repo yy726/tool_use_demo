@@ -87,6 +87,8 @@ class Config:
     grpo_accum: int = 4
     grpo_max_completion: int = 2048  # counts every turn AND the tool results (4 searches ~ 1.6k tokens)
     grpo_save_steps: int = 25
+    grpo_scale_rewards: str = "batch"  # advantages / std of the whole step; "group" is TRL's default (per prompt)
+    grpo_mask_truncated: bool = True  # rollouts cut off by the token budget stay out of the loss (DAPO)
 
     # evaluation
     bench_max_new_tokens: int = 384

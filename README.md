@@ -119,6 +119,12 @@ signals. The trade-off is that the reward cannot tell a right answer from a wron
 retrieved evidence. Factuality is therefore still logged at every step and reported by the benchmark, so that drift
 would be visible. `REWARD_AXES = ("relevance", "factuality")` in `02_grpo.ipynb` restores the earlier reward.
 
+A rollout that does not finish inside its budgets - no final answer, the tool budget broken, or cut off by
+`max_completion_length` - gets a flat -1 instead of `R`, below anything a finished rollout can get. There is no
+per-token length penalty and no KL term. Rollouts cut off by the token budget are kept out of the loss
+(`grpo_mask_truncated`), and advantages are scaled over the whole step rather than per prompt (`grpo_scale_rewards`),
+so the small cost terms keep their size next to the score. The reasons are in `02_grpo.ipynb`, section 5.
+
 `excess_cost` is the cost above the task's cheapest correct plan. `REWARD_MODE` switches between `graded_cost`
 (default), `graded` and `binary`. Every step logs the good rate, all three axes, tool cost, the share of zero-variance
 groups, and a running count of tool calls (the "QPS bill" of the run) to W&B.

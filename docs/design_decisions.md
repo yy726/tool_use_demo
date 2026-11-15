@@ -157,10 +157,14 @@ at most 2 on groundedness). A yes/no answer makes no checkable claim, so it reli
 | Cost penalty capped at 0.3 | A correct answer always beats a cheap wrong one |
 | Separate 0.2 penalty for invalid calls | Direct signal for malformed calls and bad arguments |
 | `REWARD_MODE` switch: `graded_cost`, `graded`, `binary` | Makes the ablation a one-line change |
+| Flat -1 for a rollout that does not finish inside its budgets (no final answer, tool budget broken, cut off by the token budget) | A budget override as in Kimi K3: the floor is below every finished rollout, so text that states an answer and then runs into the limit cannot outscore a rollout that stopped |
+| No per-token length penalty | Inside the budgets length does not change the reward; ToolRL found length shaping hurts small models, and the cost term already prices the tool results that use the token budget up |
+| Cut-off rollouts stay out of the loss (`grpo_mask_truncated`) | DAPO's overlong filtering: their -1 lowers the group baseline, so the rollouts that finished get the positive advantage, without a noisy gradient through a long cut-off sequence |
+| Advantages scaled over the whole step (`grpo_scale_rewards = "batch"`), not per prompt | Per-prompt scaling gives every group unit variance, so a group that differs by one redundant calculator call (0.025) would weigh as much as right against wrong |
 
 Guards against reward hacking:
 - Evidence is read only from `role == "tool"` messages, which Python writes; the model cannot fabricate it.
-- Repeated identical calls still cost; going over budget gives the lowest score.
+- Repeated identical calls still cost; going over the tool budget or the token budget gives the floor (-1).
 - Logged every step: share of zero-variance groups and tool calls per tool (the run's "QPS bill").
 
 ---
@@ -171,6 +175,9 @@ Guards against reward hacking:
 
 Reasons not to include it:
 - It matches the reference implementation (the Unsloth GRPO notebook) and TRL's default.
+- The papers in `arxiv_docs/` agree: TMax uses `beta = 0`, OpenThoughts-Agent and DAPO train without KL, and
+  DeepSeek-V3.2 reports that a weak or no KL penalty works best where the policy has to move. They limit the update
+  with clipping, larger groups and masking instead.
 - Drift is already limited by a small learning rate (5e-6), LoRA-only updates, 400 steps, and the clipping in the GRPO loss.
 - A KL term needs a second forward pass through a reference model, which is expensive on long multi-turn sequences.
 - It pulls the policy back toward the SFT starting point, and the SFT demonstrations are what we want to beat

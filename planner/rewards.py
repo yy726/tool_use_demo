@@ -14,6 +14,19 @@ restores the earlier reward.
 `excess_cost` is the cost above the task's cheapest correct plan, so necessary
 calls are free and only redundant ones are penalised. No LLM judge is involved.
 
+A rollout that does not finish inside its budgets gets a flat floor instead of R:
+
+    R = -1    if it has no final answer, broke the tool budget, or was cut off by the token budget
+
+The floor is below anything a finished rollout can get (R >= -0.5), whatever the
+cut-off text contains - a rollout that states an answer and then runs into the
+token budget must not outscore one that stopped. This is the budget override of
+Kimi K3 (reward := -1 past the budget) rather than a per-token length penalty:
+inside the budgets, length does not change the reward (ToolRL found that length
+shaping hurts small models), and the cost term already prices the thing that
+uses the token budget up, the tool results. With `binary` and `graded` the
+floor is that mode's own minimum, 0.
+
 The functions follow TRL's reward signature: they receive `completions` (one
 list of messages per rollout, including the tool messages) and every extra
 dataset column as a keyword argument - here `task`, a JSON string.
@@ -34,17 +47,28 @@ COST_SCALE = 3.0
 INVALID_WEIGHT = 0.2
 
 
+UNFINISHED_REWARD = -1.0
+REWARD_VERSION = 2  # part of the GRPO folder name: checkpoints trained on an earlier reward are not resumed
+
 REWARD_AXES = ("relevance", "groundedness")
 
 
-def reward_from_score(score: Score, mode: str = "graded_cost", axes: tuple = REWARD_AXES) -> float:
+def is_unfinished(score: Score, truncated: bool = False) -> bool:
+    """No final answer, tool budget broken, or cut off by the token budget."""
+    return bool(truncated or score.over_budget or not score.has_final_answer)
+
+
+def reward_from_score(score: Score, mode: str = "graded_cost", axes: tuple = REWARD_AXES, truncated: bool = False) -> float:
+    unfinished = is_unfinished(score, truncated)
     level = score.axis_min(axes)
     if mode == "binary":
-        return 1.0 if level >= 3 else 0.0
-    graded = (level - 1) / 3.0
+        return 1.0 if level >= 3 and not unfinished else 0.0
+    graded = 0.0 if unfinished else (level - 1) / 3.0
     if mode == "graded":
         return graded
     if mode == "graded_cost":
+        if unfinished:
+            return UNFINISHED_REWARD
         return graded - COST_WEIGHT * min(1.0, score.excess_cost / COST_SCALE) - INVALID_WEIGHT * score.invalid_fraction
     raise ValueError(f"unknown reward mode {mode!r}; choose from {REWARD_MODES}")
 
@@ -93,8 +117,18 @@ def zero_variance_fraction(task_ids: list[str], rewards: list[float]) -> float:
     return sum(max(g) - min(g) < 1e-9 for g in multi) / len(multi)
 
 
-def make_reward_fn(mode: str = "graded_cost", ledger: ToolLedger | None = None, print_every: int = 0, axes: tuple = REWARD_AXES):
+def make_reward_fn(
+    mode: str = "graded_cost",
+    ledger: ToolLedger | None = None,
+    print_every: int = 0,
+    axes: tuple = REWARD_AXES,
+    max_completion_length: int | None = None,
+):
     """Build a TRL-compatible reward function for the given mode and score axes.
+
+    `max_completion_length` is the trainer's token budget per rollout (all turns
+    and the tool results). A rollout whose `completion_ids` fill it was cut off
+    and gets the floor; without it only the message-level checks apply.
 
     Besides returning the rewards it logs all three axes, the good rate, cost and
     per-tool call counts through TRL's `log_metric`, and updates the ledger.
@@ -111,7 +145,12 @@ def make_reward_fn(mode: str = "graded_cost", ledger: ToolLedger | None = None, 
     def reward_fn(prompts=None, completions=None, task=None, **kwargs):
         tasks = [json.loads(t) if isinstance(t, str) else t for t in task]
         scores = [score_messages(t, c) for t, c in zip(tasks, completions)]
-        rewards = [reward_from_score(s, mode, axes) for s in scores]
+        completion_ids = kwargs.get("completion_ids")
+        if max_completion_length and completion_ids is not None:
+            truncated = [len(ids) >= max_completion_length for ids in completion_ids]
+        else:
+            truncated = [False] * len(scores)
+        rewards = [reward_from_score(s, mode, axes, truncated=cut) for s, cut in zip(scores, truncated)]
 
         if ledger is not None:
             for s in scores:
@@ -132,6 +171,8 @@ def make_reward_fn(mode: str = "graded_cost", ledger: ToolLedger | None = None, 
                 "planner/invalid_fraction": sum(s.invalid_fraction for s in scores) / n,
                 "planner/no_final_answer": sum(not s.has_final_answer for s in scores) / n,
                 "planner/over_budget": sum(s.over_budget for s in scores) / n,
+                "planner/truncated": sum(truncated) / n,  # cut off by the token budget: not in the loss when masked
+                "planner/unfinished": sum(is_unfinished(s, cut) for s, cut in zip(scores, truncated)) / n,  # got the floor
                 "planner/rounds": sum(s.n_rounds for s in scores) / n,
                 "planner/zero_variance_groups": zero_variance_fraction([t["task_id"] for t in tasks], rewards),
             }

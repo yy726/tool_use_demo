@@ -541,11 +541,12 @@ Run now, while the GPU is free. Base-model scores come from the cache written by
         code(
             '''
 from planner import bfcl
+from planner.rewards import REWARD_VERSION
 from planner.unsloth_utils import resolve_merged
 
 SFT_LORA = os.path.join(PERSIST, "sft_lora")
 SFT_MERGED = os.path.join(LOCAL, "sft_merged")
-STAGE = f"grpo_{cfg.reward_mode}"                  # reward ablations get their own folders and cache entries
+STAGE = f"grpo_{cfg.reward_mode}_r{REWARD_VERSION}"   # reward ablations and reward versions get their own folders and cache entries
 if tuple(cfg.reward_axes) != ("relevance", "groundedness"): STAGE += "_" + "-".join(a[:3] for a in cfg.reward_axes)
 GRPO_DIR = os.path.join(PERSIST, STAGE)
 GRPO_LORA = os.path.join(PERSIST, f"{STAGE}_lora")
@@ -611,8 +612,32 @@ benchmark, which is how you would notice the one thing this reward cannot see: a
 retrieved evidence but is the wrong part of it. `REWARD_AXES = ("relevance", "factuality")` restores the earlier reward.
 
 `excess_cost` is the cost above the task's cheapest correct plan: necessary calls are free, redundant ones are not.
-Taking the minimum means an answer from memory (no evidence retrieved) earns 0, retrieving the evidence without
-answering earns 0, and an "answer" that pastes a whole passage is capped at 1/3.
+Taking the minimum means an answer from memory (no evidence retrieved) earns 0 and an "answer" that pastes a whole
+passage is capped at 1/3.
+
+A rollout that does not finish inside its budgets gets a flat floor instead of `R`:
+
+| Rollout | Reward |
+|---|---|
+| finished: a final answer, inside the tool budget and the token budget | `R`, between -0.5 and 1 |
+| no final answer (still calling tools after round three, or the tool results used the token budget up) | -1 |
+| broke the tool budget (more than 4 calls in a round, more than 4 searches) | -1 |
+| cut off by `max_completion_length`, whatever the text contains | -1 |
+
+Three choices behind this, taken from the papers in `arxiv_docs/` and applied the same way in the GPQA notebook:
+
+1. **No KL term** (`beta = 0`). TMax, OpenThoughts-Agent and DAPO train without one, and DeepSeek-V3.2 reports that a
+   weak or no KL penalty works best where the policy has to move. The update is limited by clipping instead.
+2. **A budget, not a length penalty.** Inside the budgets, length does not change the reward: ToolRL found that
+   shaping on length hurts small models, and Kimi K3 overrides the reward with -1 past a budget rather than charging
+   per token. The cost term already prices what uses the token budget up here, the tool results.
+3. **Cut-off rollouts stay out of the loss** (`grpo_mask_truncated`, DAPO's overlong filtering). Their -1 still
+   lowers the group's baseline, so the rollouts of the same prompt that did finish get a positive advantage. A rollout
+   that ends on a tool call is not cut off in this sense: it stays in the loss and is pushed down directly.
+
+Advantages are scaled by the reward's standard deviation over the whole step (`grpo_scale_rewards = "batch"`), not
+per prompt. Per-prompt scaling gives every group unit variance, so a group whose rollouts differ only by one redundant
+calculator call (0.025 of reward) would weigh as much as a group that differs in right against wrong.
 
 The 4,000 training tasks are not spread evenly over the families (`cfg.grpo_mix`): about 70% need two or three
 dependent rounds. After SFT the single-call families get full reward on almost every rollout, so a group of eight
@@ -641,8 +666,9 @@ Each optimizer step uses `grpo_batch * grpo_accum / grpo_num_generations` prompt
 each. Rollouts stop when the model answers without a tool call, after three tool rounds, or when
 `max_completion_length` (which counts tool results too) is used up. No KL term (`beta = 0`).
 
-Logged to W&B every step: the reward, good rate, all three axes, tool cost, the share of groups whose rollouts all got the
-same reward (those carry no learning signal), TRL's `tools/call_frequency` and `tools/failure_frequency`, and a running
+Logged to W&B every step: the reward, good rate, all three axes, tool cost, the share of rollouts that got the floor
+(`planner/unfinished`) and of those cut off by the token budget (`planner/truncated`, also TRL's
+`completions/clipped_ratio`), the share of groups whose rollouts all got the same reward (those carry no learning signal), TRL's `tools/call_frequency` and `tools/failure_frequency`, and a running
 count of calls per tool under `qps/` - an estimate of what this run would cost against real tools.
 """
         ),
@@ -671,7 +697,9 @@ else:
         warmup_ratio = 0.1,
         lr_scheduler_type = "linear",
         optim = "adamw_8bit",
-        beta = 0.0,
+        beta = 0.0,                                           # no KL term
+        scale_rewards = cfg.grpo_scale_rewards,               # "batch": shaping terms keep their size next to the score
+        mask_truncated_completions = cfg.grpo_mask_truncated, # cut-off rollouts stay out of the loss
         logging_steps = 1,
         per_device_train_batch_size = cfg.grpo_batch,
         gradient_accumulation_steps = cfg.grpo_accum,
@@ -690,7 +718,8 @@ else:
     trainer = GRPOTrainer(
         model = model,
         processing_class = tokenizer,
-        reward_funcs = [make_reward_fn(cfg.reward_mode, ledger = ledger, print_every = 20, axes = cfg.reward_axes)],
+        reward_funcs = [make_reward_fn(cfg.reward_mode, ledger = ledger, print_every = 20, axes = cfg.reward_axes,
+                                       max_completion_length = cfg.grpo_max_completion)],
         tools = TOOLS,
         args = args,
         train_dataset = dataset,
